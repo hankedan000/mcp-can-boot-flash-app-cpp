@@ -14,7 +14,6 @@
 #include <linux/can/raw.h>
 #include <net/if.h>
 #include <signal.h>
-#include <stdexcept>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -24,6 +23,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <argparse/argparse.hpp>
 #include <array>
 #include <cctype>
 #include <chrono>
@@ -34,6 +34,7 @@
 #include <iostream>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <tqdm.h>
 #include <vector>
@@ -92,7 +93,7 @@ struct Options {
     uint32_t canIdMcu = CAN_ID_MCU_TO_REMOTE_DEFAULT;
     uint32_t canIdRemote = CAN_ID_REMOTE_TO_MCU_DEFAULT;
     bool sff = false;
-    int pingMs = 0;
+    unsigned int pingMs = CAN_PING_INTERVAL_DEFAULT_MS;
     bool verbose = false;
 };
 
@@ -364,7 +365,6 @@ private:
     size_t remainingBytes_ = 0u; // bytes remaining in read operation
     std::array<uint8_t, 3> deviceSignature_;
     size_t deviceFlashSize_ = 0u;
-    steady_clock::time_point flashStartTs_;
     steady_clock::time_point lastPing_;
     tqdm tqdmBar_;
 
@@ -482,7 +482,6 @@ private:
                 }
             }
             std::cout << "Got bootloader start, entering flash mode ...\n";
-            flashStartTs_ = steady_clock::now();
             // send FLASH_INIT
             std::vector<uint8_t> data = { mcuIdBytes_[0], mcuIdBytes_[1], (uint8_t)CMD_FLASH_INIT, 0x00,
                                                                         deviceSignature_[0], deviceSignature_[1], deviceSignature_[2], 0x00 };
@@ -540,8 +539,7 @@ private:
             memMapCurrentIdx_ += byteCount;
             onFlashReady(data);
         } else if (cmd == CMD_START_APP) {
-            auto elapsed = duration_cast<milliseconds>(steady_clock::now() - flashStartTs_).count();
-            std::cout << "Flash done in " << elapsed << " ms. MCU starting app.\n";
+            std::cout << "Flash done. MCU starting app.\n";
             exitClean(0);
         } else {
             if (opt_.verbose) std::cerr << "WARNING: unexpected in STATE_FLASHING cmd=" << (int)cmd << "\n";
@@ -727,13 +725,12 @@ private:
 
     void readDone() {
         progressStop();
+        std::cout << "Reading flash done.\n";
         // create memmap with readData at 0x0000
         MemoryMap out;
         out[0x0000] = readData_;
         IntelHex::writeFile(opt_.file, out);
         std::cout << "Hex file written to " << opt_.file << "\n";
-        auto elapsed = duration_cast<milliseconds>(steady_clock::now() - flashStartTs_).count();
-        std::cout << "Reading flash done in " << elapsed << " ms.\n";
         sendStartApp();
     }
 
@@ -779,94 +776,145 @@ private:
     }
 };
 
-// Show usage information
-static void showUsage(const char* progName) {
-    std::cout << "Usage: " << progName << " -f <hexfile> -p <partno> -m <mcuid> [options]\n";
-    std::cout << "Options:\n";
-    std::cout << "  -f, --file <file>     Hex file to flash (or '-' for stdin/stdout)\n";
-    std::cout << "  -i, --iface <iface>   CAN interface (default: can0)\n";
-    std::cout << "  -p, --partno <partno> AVR device part number (e.g., m1284p)\n";
-    std::cout << "  -m, --mcuid <id>      MCU bootloader ID (hex or decimal)\n";
-    std::cout << "  -e                    Erase flash before flashing\n";
-    std::cout << "  -V                    Do not verify after flashing\n";
-    std::cout << "  -r <maxaddr>          Read flash up to max address and save to file\n";
-    std::cout << "  -F                    Force flashing even on version mismatch\n";
-    std::cout << "  --reset <id#data>     Send CAN reset message at startup\n";
-    std::cout << "  --can-id-mcu <id>     CAN-ID from MCU to remote (default: 0x1FFFFF01)\n";
-    std::cout << "  --can-id-remote <id>  CAN-ID from remote to MCU (default: 0x1FFFFF02)\n";
-    std::cout << "  --sff                 Use Standard Frame Format (SFF)\n";
-    std::cout << "  --ping <ms>           Send ping interval in ms (default 75)\n";
-    std::cout << "  -v, --verbose         Enable verbose logging\n";
-    std::cout << "  -h, --help            Show this help menu\n";
-    std::cout << "\nExamples:\n";
-    std::cout << "  " << progName << " -f firmware.hex -p m1284p -m 0x0042\n";
-    std::cout << "  " << progName << " -f firmware.hex -p m1284p -m 0x0042 --reset 020040FF#4201FA\n";
-    std::cout << "  " << progName << " -r 0x2000 -f dump.hex -p m328p -m 0x0042\n";
+template <typename OPT_T>
+bool
+getOption(
+    OPT_T                          & optValue,
+    const argparse::ArgumentParser & parser,
+    const std::string              & argName) {
+    try {
+        if (parser.is_used(argName)) {
+            optValue = parser.get<OPT_T>(argName);
+            return true;
+        }
+    } catch (const std::exception & e) {
+        throw std::invalid_argument(
+            "failed to get option from arg '" + argName + "': " + e.what());
+    }
+    return false;
 }
 
-int main(int argc, char** argv) {
+int main(const int argc, const char** argv) {
     signal(SIGINT, sigint_handler);
+    const std::string PROG_NAME = "mcp-can-boot-flasher";
+    argparse::ArgumentParser parser(PROG_NAME, "1.0", argparse::default_arguments::help);
+
+    parser.add_epilog("Examples:\n"
+        "  " + PROG_NAME + " -f firmware.hex -p m1284p -m 0x0042\n" +
+        "  " + PROG_NAME + " -f firmware.hex -p m1284p -m 0x0042 --reset 020040FF#4201FA\n" +
+        "  " + PROG_NAME + " -r 0x2000 -f dump.hex -p m328p -m 0x0042\n");
+
+    parser.add_argument("-f", "--file")
+        .help("Hex file to flash (or '-' for stdin/stdout)")
+        .metavar("<file>")
+        .required();
+
+    parser.add_argument("-i", "--iface")
+        .help("CAN interface")
+        .metavar("<iface>")
+        .default_value("can0")
+        .nargs(1);
+
+    parser.add_argument("-p", "--partno")
+        .help("AVR device part number (e.g., m1284p)")
+        .metavar("<partno>")
+        .required();
+
+    // TODO parser only does hex or dec, so i chose decimal for now
+    parser.add_argument("-m", "--mcuid")
+        .help("MCU bootloader ID (hex or decimal)")
+        .metavar("<id>")
+        .scan<'u', uint32_t>()
+        .required();
+
+    parser.add_argument("-e")
+        .help("Erase flash before flashing")
+        .default_value(false)
+        .implicit_value(true);
+
+    parser.add_argument("-V")
+        .help("Do not verify after flashing")
+        .default_value(false)
+        .implicit_value(true);
+
+    parser.add_argument("-r")
+        .help("Read flash up to max address (in hex) and save to file")
+        .metavar("<maxaddr>")
+        .scan<'x', uint32_t>()
+        .default_value(-1)
+        .nargs(1);
+
+    parser.add_argument("-F")
+        .help("Force flashing even on version mismatch")
+        .default_value(false)
+        .implicit_value(true);
+
+    parser.add_argument("--reset")
+        .help("Send CAN reset message at startup")
+        .metavar("<id#data>")
+        .nargs(1);
+
+    parser.add_argument("--can-id-mcu")
+        .help("CAN-ID from MCU to remote")
+        .metavar("<id>")
+        .default_value(CAN_ID_MCU_TO_REMOTE_DEFAULT)
+        .scan<'x', uint32_t>()
+        .nargs(1);
+
+    parser.add_argument("--can-id-remote")
+        .help("CAN-ID from remote to MCU")
+        .metavar("<id>")
+        .default_value(CAN_ID_REMOTE_TO_MCU_DEFAULT)
+        .scan<'x', uint32_t>()
+        .nargs(1);
+
+    parser.add_argument("--sff")
+        .help("Use Standard Frame Format (SFF)")
+        .default_value(false)
+        .implicit_value(true);
+
+    parser.add_argument("--ping")
+        .help("Send ping interval in ms")
+        .metavar("<ms>")
+        .default_value(CAN_PING_INTERVAL_DEFAULT_MS)
+        .scan<'u', uint32_t>()
+        .nargs(1);
+
+    parser.add_argument("-v", "--verbose")
+        .help("Enable verbose logging")
+        .default_value(false)
+        .implicit_value(true);
+
     Options opt;
-    const char* shortopts = "f:i:p:m:er:VFRvh";
-    static struct option longopts[] = {
-        {"file"         , required_argument, 0, 'f' },
-        {"iface"        , required_argument, 0, 'i' },
-        {"partno"       , required_argument, 0, 'p' },
-        {"mcuid"        , required_argument, 0, 'm' },
-        {"e"            , no_argument      , 0, 'e' },
-        {"V"            , no_argument      , 0, 'V' },
-        {"r"            , required_argument, 0, 'r' },
-        {"F"            , no_argument      , 0, 'F' },
-        {"reset"        , required_argument, 0, 1000},
-        {"can-id-mcu"   , required_argument, 0, 1001},
-        {"can-id-remote", required_argument, 0, 1002},
-        {"sff"          , no_argument      , 0, 1003},
-        {"ping"         , required_argument, 0, 1004},
-        {"verbose"      , no_argument      , 0, 'v' },
-        {"help"         , no_argument      , 0, 'h' },
-        {0,0,0,0}
-    };
+    try
+	{
+    	parser.parse_args(argc, argv);
 
-    if (argc == 1) {
-        showUsage(argv[0]);
-        return 1;
-    }
-
-    int c = '\0';
-    int optidx = 0;
-    constexpr int AUTO_BASE = 0u;
-    while ((c = getopt_long(argc, argv, shortopts, longopts, &optidx)) != -1) {
-        switch (c) {
-            case 'f':  opt.file = optarg; break;
-            case 'i':  opt.iface = optarg; break;
-            case 'p':  opt.partno = optarg; break;
-            case 'm':  opt.mcuid = std::stoul(optarg, 0u, AUTO_BASE); break;
-            case 'e':  opt.doErase = true; break;
-            case 'V':  opt.doVerify = false; break;
-            case 'r':  opt.doRead = true; opt.readMax = std::stoul(optarg, 0u, AUTO_BASE); break;
-            case 'F':  opt.force = true; break;
-            case 'R':  /* alias handled by longopt */ break;
-            case 'v':  opt.verbose = true; break;
-            case 1000: opt.resetMsg = optarg; break;
-            case 1001: opt.canIdMcu = std::stoul(optarg, 0u, AUTO_BASE); break;
-            case 1002: opt.canIdRemote = std::stoul(optarg, 0u, AUTO_BASE); break;
-            case 1003: opt.sff = true; break;
-            case 1004: opt.pingMs = atoi(optarg); break;
-            case 'h':  showUsage(argv[0]); return 0;
-            case '?':
-            default:
-                std::cerr << "Unknown option\n";
-                return 1;
+        // fill out Options from command line arguments
+        getOption(opt.file, parser, "file");
+        getOption(opt.iface, parser, "iface");
+        getOption(opt.partno, parser, "partno");
+        getOption(opt.mcuid, parser, "mcuid");
+        getOption(opt.doErase, parser, "-e");
+        getOption(opt.doVerify, parser, "-v");
+        if (getOption(opt.readMax, parser, "-r")) {
+            opt.doRead = true;
+            opt.doVerify = false; // can't do verify if reading
         }
-    }
-
-    // required args
-    if (opt.file.empty()) { std::cerr << "Missing -f/--file\n"; return 1; }
-    if (opt.partno.empty()) { std::cerr << "Missing -p/--partno\n"; return 1; }
-    if (opt.mcuid == 0) { std::cerr << "Missing -m/--mcuid (e.g. 0x0042)\n"; return 1; }
-
-    // if read only, disable verify
-    if (opt.doRead) opt.doVerify = false;
+        getOption(opt.force, parser, "F");
+        getOption(opt.resetMsg, parser, "reset");
+        getOption(opt.canIdMcu, parser, "can-id-mcu");
+        getOption(opt.canIdRemote, parser, "can-id-remote");
+        getOption(opt.sff, parser, "sff");
+        getOption(opt.pingMs, parser, "ping");
+        getOption(opt.verbose, parser, "verbose");
+	}
+	catch (const std::exception & e)
+	{
+		std::cerr << "ERROR: " << e.what() << "\n";
+		std::cerr << parser;
+		return 1;
+	}
 
     try {
         FlashApp app(opt);

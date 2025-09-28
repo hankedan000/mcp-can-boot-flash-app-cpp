@@ -7,7 +7,8 @@ endif()
 
 project(mcp_can_boot_flash_app VERSION 1.0.0)
 
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON) # used by SonarQube in IDE
 
 # add project's module directory to CMAKE_MODULE_PATH
